@@ -15,6 +15,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 try:
@@ -26,7 +28,7 @@ except ImportError:
 # CONFIG
 # ============================================================
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BOT_USERNAME = "PrimeGC_Topup_Bot"
 SUPPORT_USERNAME = "@PrimeGC_6"
 
@@ -47,19 +49,7 @@ DB_PATH = "codes.db"
 STAR_PACKS = [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 PREMIUM_DURATIONS = [3, 6, 12]
 PLATFORMS = ["Kinguin", "BSV", "G2A"]
-
-CODE_COLUMNS = [
-    "code",
-    "order_name",
-    "duration_months",
-    "item_type",
-    "item_value",
-    "activated",
-    "activated_by",
-    "activated_user_id",
-    "activated_at",
-    "expires_at",
-]
+MAX_CUSTOM_QTY = 100
 
 # ============================================================
 # MINI WEB SERVER (To satisfy Render & UptimeRobot HEAD/GET requests)
@@ -83,9 +73,13 @@ class SimpleHandler(BaseHTTPRequestHandler):
 
 
 def run_dummy_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), SimpleHandler)
-    server.serve_forever()
+    try:
+        port = int(os.environ.get("PORT", 10000))
+        server = HTTPServer(("0.0.0.0", port), SimpleHandler)
+        print(f"🌐 Dummy HTTP server listening on port {port}")
+        server.serve_forever()
+    except Exception as e:
+        print(f"⚠️ Dummy web server error: {e}")
 
 
 # ============================================================
@@ -131,8 +125,7 @@ class DBHandle:
         return False
 
     def execute(self, sql: str, params: list | tuple = ()):
-        cur = self._conn.execute(sql, list(params))
-        return cur
+        return self._conn.execute(sql, list(params))
 
     def executemany(self, sql: str, seq_of_params):
         for params in seq_of_params:
@@ -210,7 +203,9 @@ def init_db():
             activated_by TEXT,
             activated_user_id INTEGER,
             activated_at TEXT,
-            expires_at TEXT
+            expires_at TEXT,
+            fulfilled INTEGER DEFAULT 0,
+            fulfilled_at TEXT
         )
         """)
         info_rows = conn.fetchall_dicts("PRAGMA table_info(codes)")
@@ -221,6 +216,10 @@ def init_db():
             )
         if "item_value" not in cols:
             conn.execute("ALTER TABLE codes ADD COLUMN item_value INTEGER")
+        if "fulfilled" not in cols:
+            conn.execute("ALTER TABLE codes ADD COLUMN fulfilled INTEGER DEFAULT 0")
+        if "fulfilled_at" not in cols:
+            conn.execute("ALTER TABLE codes ADD COLUMN fulfilled_at TEXT")
 
         conn.execute(
             """
@@ -228,6 +227,13 @@ def init_db():
             SET item_type = 'premium',
                 item_value = duration_months
             WHERE item_type IS NULL OR item_value IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE codes
+            SET fulfilled = 0
+            WHERE activated = 1 AND fulfilled IS NULL
             """
         )
         conn.execute(
@@ -340,6 +346,41 @@ def _get_saved_avail_filter(context: ContextTypes.DEFAULT_TYPE) -> tuple[str, st
     )
 
 
+async def _create_and_send_links(
+    reply_func,
+    context: ContextTypes.DEFAULT_TYPE,
+    category: str,
+    order_name: str,
+    pack_val: int,
+    qty: int,
+):
+    duration_col_val = pack_val if category == "premium" else 0
+    codes_to_insert = []
+    generated_links = []
+
+    for _ in range(qty):
+        code = generate_code()
+        codes_to_insert.append(
+            (code, order_name, duration_col_val, category, pack_val)
+        )
+        link = f"https://t.me/{BOT_USERNAME}?start={code}"
+        generated_links.append(link)
+
+    with get_db_connection() as conn:
+        conn.executemany(
+            """
+            INSERT INTO codes (code, order_name, duration_months, item_type, item_value, fulfilled)
+            VALUES (?, ?, ?, ?, ?, 0)
+            """,
+            codes_to_insert,
+        )
+        conn.commit()
+
+    context.user_data.pop("awaiting_custom_qty", None)
+    links_text = "\n".join(generated_links)
+    await reply_func(links_text, disable_web_page_preview=True)
+
+
 # ============================================================
 # /START HANDLER
 # ============================================================
@@ -350,6 +391,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not update.message or not user:
         return
+
+    context.user_data.pop("awaiting_custom_qty", None)
 
     if is_admin(user) and not ADMIN_CHAT_ID:
         ADMIN_CHAT_ID = update.effective_chat.id
@@ -367,6 +410,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     or 0
                 )
+                pending_fulfill = int(
+                    conn.fetchval(
+                        "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 0",
+                        default=0,
+                    )
+                    or 0
+                )
 
             available_codes_count = total_codes - activated_codes
 
@@ -374,12 +424,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "👋 <b>Admin Dashboard</b>\n\n"
                 "📊 <b>Link Report:</b>\n"
                 f"• Total Links: {total_codes}\n"
-                f"• Activated: {activated_codes}\n"
+                f"• Activated: {activated_codes} (⏳ Pending: {pending_fulfill})\n"
                 f"• Available: {available_codes_count}\n\n"
                 "<b>Commands:</b>\n"
                 "• /genlinks - Generate links (Premium / Stars)\n"
                 "• /available - Browse by platform & duration/pack\n"
-                "• /activated - View activated codes & user details\n"
+                "• /activated - View & fulfill activated orders\n"
                 "• /delcode CODE1 CODE2 - Delete unused codes",
                 parse_mode="HTML",
             )
@@ -509,7 +559,8 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
                 activated_by = ?,
                 activated_user_id = ?,
                 activated_at = ?,
-                expires_at = ?
+                expires_at = ?,
+                fulfilled = 0
             WHERE code = ? AND activated = 0
             """,
             (username, user.id, activated_time, expires_time, code),
@@ -563,7 +614,7 @@ async def cancel_claim_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 # ============================================================
-# /GENLINKS & STEPPED CALLBACKS
+# /GENLINKS & STEPPED CALLBACKS (WITH CUSTOM QTY)
 # ============================================================
 
 
@@ -573,6 +624,8 @@ async def genlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(user):
         await update.message.reply_text("❌ You are not authorized to use this command.")
         return
+
+    context.user_data.pop("awaiting_custom_qty", None)
 
     if not ADMIN_CHAT_ID:
         ADMIN_CHAT_ID = update.effective_chat.id
@@ -669,6 +722,8 @@ async def pack_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     pack_val = int(query.data.split(":", 1)[1])
     context.user_data["selected_pack"] = pack_val
+    context.user_data.pop("awaiting_custom_qty", None)
+
     order_name = context.user_data.get("selected_order", "N/A")
     category = context.user_data.get("selected_category", "premium")
 
@@ -683,7 +738,10 @@ async def pack_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("3x", callback_data="qty:3"),
             InlineKeyboardButton("5x", callback_data="qty:5"),
             InlineKeyboardButton("10x", callback_data="qty:10"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("✏️ Custom Qty", callback_data="qty:custom"),
+        ],
     ]
 
     await query.edit_message_text(
@@ -703,41 +761,90 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    qty = int(query.data.split(":", 1)[1])
-    category = context.user_data.pop("selected_category", None)
-    order_name = context.user_data.pop("selected_order", None)
-    pack_val = context.user_data.pop("selected_pack", None)
+    raw_qty = query.data.split(":", 1)[1]
+    category = context.user_data.get("selected_category")
+    order_name = context.user_data.get("selected_order")
+    pack_val = context.user_data.get("selected_pack")
 
     if not category or not order_name or not pack_val:
         await query.edit_message_text("❌ Session expired. Please use /genlinks again.")
         return
 
-    duration_col_val = pack_val if category == "premium" else 0
-
-    codes_to_insert = []
-    generated_links = []
-
-    for _ in range(qty):
-        code = generate_code()
-        codes_to_insert.append(
-            (code, order_name, duration_col_val, category, pack_val)
+    if raw_qty == "custom":
+        context.user_data["awaiting_custom_qty"] = True
+        keyboard = [
+            [InlineKeyboardButton("❌ Cancel", callback_data="cancel_custom_qty")]
+        ]
+        await query.edit_message_text(
+            f"✏️ Enter custom quantity (1 to {MAX_CUSTOM_QTY}):",
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
-        link = f"https://t.me/{BOT_USERNAME}?start={code}"
-        generated_links.append(link)
+        return
 
-    with get_db_connection() as conn:
-        conn.executemany(
-            """
-            INSERT INTO codes (code, order_name, duration_months, item_type, item_value)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            codes_to_insert,
+    qty = int(raw_qty)
+    context.user_data.pop("selected_category", None)
+    context.user_data.pop("selected_order", None)
+    context.user_data.pop("selected_pack", None)
+    context.user_data.pop("awaiting_custom_qty", None)
+
+    await _create_and_send_links(
+        query.edit_message_text, context, category, order_name, pack_val, qty
+    )
+
+
+async def cancel_custom_qty_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer("Cancelled")
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    context.user_data.pop("awaiting_custom_qty", None)
+    context.user_data.pop("selected_category", None)
+    context.user_data.pop("selected_order", None)
+    context.user_data.pop("selected_pack", None)
+    await query.edit_message_text("❌ Custom quantity cancelled. Use /genlinks to start again.")
+
+
+async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle admin custom quantity input when awaiting_custom_qty is active."""
+    user = update.effective_user
+    if not update.message or not update.message.text or not user:
+        return
+    if not is_admin(user):
+        return
+    if not context.user_data.get("awaiting_custom_qty"):
+        return
+
+    text_val = update.message.text.strip()
+    if not text_val.isdigit():
+        await update.message.reply_text(
+            f"⚠️ Please enter a valid number between 1 and {MAX_CUSTOM_QTY}, or use /genlinks again."
         )
-        conn.commit()
+        return
 
-    links_text = "\n".join(generated_links)
+    qty = int(text_val)
+    if qty < 1 or qty > MAX_CUSTOM_QTY:
+        await update.message.reply_text(
+            f"⚠️ Quantity must be between 1 and {MAX_CUSTOM_QTY}."
+        )
+        return
 
-    await query.edit_message_text(links_text, disable_web_page_preview=True)
+    category = context.user_data.pop("selected_category", None)
+    order_name = context.user_data.pop("selected_order", None)
+    pack_val = context.user_data.pop("selected_pack", None)
+    context.user_data.pop("awaiting_custom_qty", None)
+
+    if not category or not order_name or not pack_val:
+        await update.message.reply_text("❌ Session expired. Please use /genlinks again.")
+        return
+
+    await _create_and_send_links(
+        update.message.reply_text, context, category, order_name, pack_val, qty
+    )
 
 
 # ============================================================
@@ -751,6 +858,7 @@ async def available_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ You are not authorized.")
         return
 
+    context.user_data.pop("awaiting_custom_qty", None)
     await send_platform_picker(update.message, is_callback=False)
 
 
@@ -1342,8 +1450,160 @@ async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# /ACTIVATED COMMAND
+# /ACTIVATED COMMAND & ORDER FULFILLED TRACKING
 # ============================================================
+
+
+async def _send_activated_view(target, mode: str = "all", is_callback: bool = False):
+    with get_db_connection() as conn:
+        pending_cnt = int(
+            conn.fetchval(
+                "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 0",
+                default=0,
+            )
+            or 0
+        )
+        fulfilled_cnt = int(
+            conn.fetchval(
+                "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 1",
+                default=0,
+            )
+            or 0
+        )
+
+        if mode == "pending":
+            rows = conn.fetchall_dicts(
+                """
+                SELECT * FROM codes
+                WHERE activated = 1 AND COALESCE(fulfilled, 0) = 0
+                ORDER BY rowid DESC LIMIT 20
+                """
+            )
+            header_title = "⏳ <b>Pending Activated Orders (Latest 20):</b>\n"
+        elif mode == "fulfilled":
+            rows = conn.fetchall_dicts(
+                """
+                SELECT * FROM codes
+                WHERE activated = 1 AND COALESCE(fulfilled, 0) = 1
+                ORDER BY rowid DESC LIMIT 20
+                """
+            )
+            header_title = "✅ <b>Fulfilled Orders (Latest 20):</b>\n"
+        else:
+            rows = conn.fetchall_dicts(
+                """
+                SELECT * FROM codes
+                WHERE activated = 1
+                ORDER BY rowid DESC LIMIT 20
+                """
+            )
+            header_title = "⚠️ <b>Activated Codes & Orders (Latest 20):</b>\n"
+
+    filter_keyboard = [
+        [
+            InlineKeyboardButton(
+                f"⏳ Pending ({pending_cnt})", callback_data="act_view:pending"
+            ),
+            InlineKeyboardButton(
+                f"✅ Fulfilled ({fulfilled_cnt})", callback_data="act_view:fulfilled"
+            ),
+            InlineKeyboardButton(
+                f"📋 All ({pending_cnt + fulfilled_cnt})", callback_data="act_view:all"
+            ),
+        ]
+    ]
+
+    if not rows:
+        empty_text = (
+            f"{header_title}\n"
+            f"📊 Pending: <b>{pending_cnt}</b> | Fulfilled: <b>{fulfilled_cnt}</b>\n\n"
+            "No records found in this view."
+        )
+        if is_callback:
+            await target.edit_message_text(
+                empty_text,
+                reply_markup=InlineKeyboardMarkup(filter_keyboard),
+                parse_mode="HTML",
+            )
+        else:
+            await target.reply_text(
+                empty_text,
+                reply_markup=InlineKeyboardMarkup(filter_keyboard),
+                parse_mode="HTML",
+            )
+        return
+
+    lines = [
+        header_title,
+        f"📊 Pending: <b>{pending_cnt}</b> | Fulfilled: <b>{fulfilled_cnt}</b>\n",
+    ]
+    action_buttons = []
+
+    for row in rows:
+        safe_order = html.escape(str(row["order_name"]))
+        safe_by = html.escape(str(row["activated_by"]))
+        short_tag, _ = describe_row_item(row)
+        is_done = int(row.get("fulfilled") or 0) == 1
+        status_line = (
+            f"📌 Status: <b>✅ Fulfilled</b> ({html.escape(str(row.get('fulfilled_at') or ''))})\n"
+            if is_done
+            else "📌 Status: <b>⏳ Pending Fulfillment</b>\n"
+        )
+        expire_line = (
+            f"📅 Expires: {row['expires_at']}\n"
+            if row.get("expires_at")
+            else ""
+        )
+        lines.append(
+            f"🔑 <code>{row['code']}</code> | {safe_order} ({html.escape(short_tag)})\n"
+            f"{status_line}"
+            f"👤 By: {safe_by} (ID: <code>{row['activated_user_id']}</code>)\n"
+            f"🕒 At: {row['activated_at']}\n"
+            f"{expire_line}"
+        )
+        if not is_done and len(action_buttons) < 8:
+            action_buttons.append(
+                [
+                    InlineKeyboardButton(
+                        f"✅ Fulfill {row['code']}",
+                        callback_data=f"fulfill:{row['code']}:{mode}",
+                    )
+                ]
+            )
+
+    full_keyboard = filter_keyboard + action_buttons
+    message_text = "\n".join(lines)
+
+    if len(message_text) <= 4000:
+        if is_callback:
+            await target.edit_message_text(
+                message_text,
+                reply_markup=InlineKeyboardMarkup(full_keyboard),
+                parse_mode="HTML",
+            )
+        else:
+            await target.reply_text(
+                message_text,
+                reply_markup=InlineKeyboardMarkup(full_keyboard),
+                parse_mode="HTML",
+            )
+    else:
+        current_chunk = []
+        current_length = 0
+        for line in lines:
+            if current_length + len(line) + 1 > 3900:
+                await target.reply_text("\n".join(current_chunk), parse_mode="HTML")
+                current_chunk = [line]
+                current_length = len(line)
+            else:
+                current_chunk.append(line)
+                current_length += len(line) + 1
+        if current_chunk:
+            await target.reply_text(
+                "\n".join(current_chunk),
+                reply_markup=InlineKeyboardMarkup(full_keyboard),
+                parse_mode="HTML",
+            )
 
 
 async def activated_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1352,54 +1612,85 @@ async def activated_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ You are not authorized.")
         return
 
-    with get_db_connection() as conn:
-        rows = conn.fetchall_dicts(
-            "SELECT * FROM codes WHERE activated = 1 ORDER BY rowid DESC LIMIT 50"
-        )
+    context.user_data.pop("awaiting_custom_qty", None)
+    await _send_activated_view(update.message, mode="all", is_callback=False)
 
-    if not rows:
-        await update.message.reply_text("⚠️ No activated codes found.")
+
+async def activated_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
         return
 
-    lines = ["⚠️ <b>Activated Codes & User Details (Latest 50):</b>\n"]
-    for row in rows:
-        safe_order = html.escape(str(row["order_name"]))
-        safe_by = html.escape(str(row["activated_by"]))
-        short_tag, _ = describe_row_item(row)
-        expire_line = (
-            f"📅 Expires: {row['expires_at']}\n"
-            if row.get("expires_at")
-            else ""
-        )
-        lines.append(
-            f"🔑 <code>{row['code']}</code> | {safe_order} ({html.escape(short_tag)})\n"
-            f"👤 By: {safe_by} (ID: <code>{row['activated_user_id']}</code>)\n"
-            f"🕒 At: {row['activated_at']}\n"
-            f"{expire_line}"
-        )
+    mode = query.data.split(":", 1)[1]
+    await _send_activated_view(query, mode=mode, is_callback=True)
 
-    current_chunk = []
-    current_length = 0
-    for line in lines:
-        if current_length + len(line) + 1 > 4000:
-            await update.message.reply_text("\n".join(current_chunk), parse_mode="HTML")
-            current_chunk = [line]
-            current_length = len(line)
-        else:
-            current_chunk.append(line)
-            current_length += len(line) + 1
 
-    if current_chunk:
-        await update.message.reply_text("\n".join(current_chunk), parse_mode="HTML")
+async def mark_fulfilled_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    _, code, mode = query.data.split(":", 2)
+    fulfilled_time = format_time(datetime.now(IST))
+
+    with get_db_connection() as conn:
+        row = conn.fetchone_dict("SELECT * FROM codes WHERE code = ?", (code,))
+        if row and row["activated"]:
+            conn.execute(
+                """
+                UPDATE codes
+                SET fulfilled = 1,
+                    fulfilled_at = COALESCE(fulfilled_at, ?)
+                WHERE code = ? AND activated = 1
+                """,
+                (fulfilled_time, code),
+            )
+            conn.commit()
+
+    await _send_activated_view(query, mode=mode, is_callback=True)
 
 
 # ============================================================
-# MAIN
+# SAFE STARTUP & MAIN
 # ============================================================
+
+
+def validate_startup_config() -> bool:
+    if not BOT_TOKEN:
+        print("❌ ERROR: BOT_TOKEN environment variable is missing.")
+        return False
+
+    if _using_turso():
+        if libsql is None:
+            print("❌ ERROR: 'libsql' is not installed; cannot connect to Turso.")
+            return False
+        if not TURSO_DATABASE_URL.startswith(("libsql://", "https://")):
+            print(
+                "⚠️ WARNING: TURSO_DATABASE_URL format looks unusual; attempting connection anyway."
+            )
+        print("☁️ Storage mode: Turso Cloud DB (persistent)")
+    else:
+        print(f"💾 Storage mode: Local SQLite ({DB_PATH})")
+
+    return True
 
 
 def main():
-    init_db()
+    if not validate_startup_config():
+        return
+
+    try:
+        init_db()
+        print("✅ Database initialized successfully.")
+    except Exception as e:
+        print(f"❌ Database initialization failed: {e}")
+        return
 
     server_thread = threading.Thread(target=run_dummy_server, daemon=True)
     server_thread.start()
@@ -1413,7 +1704,7 @@ def main():
     application.add_handler(CommandHandler("activated", activated_codes))
     application.add_handler(CommandHandler("delcode", delcode_command))
 
-    # Stepped Generation Callbacks
+    # Stepped Generation Callbacks + Custom Qty Input
     application.add_handler(
         CallbackQueryHandler(category_selected, pattern=r"^category:")
     )
@@ -1421,6 +1712,9 @@ def main():
     application.add_handler(CallbackQueryHandler(pack_selected, pattern=r"^pack:"))
     application.add_handler(
         CallbackQueryHandler(quantity_selected, pattern=r"^qty:")
+    )
+    application.add_handler(
+        CallbackQueryHandler(cancel_custom_qty_callback, pattern=r"^cancel_custom_qty$")
     )
 
     # Available Platform -> Duration/Pack -> Links + Bulk Delete Callbacks
@@ -1452,6 +1746,14 @@ def main():
         CallbackQueryHandler(cancel_bulk_delete_callback, pattern=r"^cancel_bulk$")
     )
 
+    # Activated Orders & Fulfilled Tracking Callbacks
+    application.add_handler(
+        CallbackQueryHandler(activated_view_callback, pattern=r"^act_view:")
+    )
+    application.add_handler(
+        CallbackQueryHandler(mark_fulfilled_callback, pattern=r"^fulfill:")
+    )
+
     # Stepped Activation Callbacks
     application.add_handler(
         CallbackQueryHandler(confirm_claim_callback, pattern=r"^confirm_claim:")
@@ -1460,7 +1762,12 @@ def main():
         CallbackQueryHandler(cancel_claim_callback, pattern=r"^cancel_claim$")
     )
 
-    print("🤖 Bot is running...")
+    # Text handler for admin custom quantity
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input)
+    )
+
+    print("🤖 @PrimeGC_Topup_Bot is running...")
     application.run_polling(drop_pending_updates=True)
 
 
