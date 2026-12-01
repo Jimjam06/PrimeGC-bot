@@ -38,6 +38,7 @@ DB_PATH = "codes.db"
 
 STAR_PACKS = [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 PREMIUM_DURATIONS = [3, 6, 12]
+PLATFORMS = ["Kinguin", "BSV", "G2A"]
 
 # ============================================================
 # MINI WEB SERVER (To satisfy Render & UptimeRobot HEAD/GET requests)
@@ -167,6 +168,42 @@ def describe_row_item(row) -> tuple[str, str]:
     return f"{val}M", f"Telegram Premium ({val} Months)"
 
 
+def format_spec_label(spec_key: str) -> tuple[str, str]:
+    """Convert filter spec_key (e.g. 'all', 'p:3', 's:100') into (button_text, display_text)."""
+    if spec_key == "all":
+        return "All Durations / Packs", "All Durations / Packs"
+    if spec_key.startswith("p:"):
+        m = int(spec_key.split(":", 1)[1])
+        return f"{m} Months", f"{m} Months (Telegram Premium)"
+    if spec_key.startswith("s:"):
+        st = int(spec_key.split(":", 1)[1])
+        return f"⭐ {st:,} Stars", f"{st:,} Stars (Telegram Stars)"
+    return spec_key, spec_key
+
+
+def build_spec_filter_sql(platform: str, spec_key: str) -> tuple[str, list]:
+    """Return SQL WHERE clause fragment (starting with AND) and parameters for unused codes."""
+    clauses = ["activated = 0"]
+    params: list = []
+
+    if platform != "ALL":
+        clauses.append("order_name = ?")
+        params.append(platform)
+
+    if spec_key.startswith("p:"):
+        m = int(spec_key.split(":", 1)[1])
+        clauses.append("COALESCE(item_type, 'premium') = 'premium'")
+        clauses.append("COALESCE(item_value, duration_months) = ?")
+        params.append(m)
+    elif spec_key.startswith("s:"):
+        st = int(spec_key.split(":", 1)[1])
+        clauses.append("item_type = 'stars'")
+        clauses.append("COALESCE(item_value, duration_months) = ?")
+        params.append(st)
+
+    return " AND " + " AND ".join(clauses), params
+
+
 # ============================================================
 # /START HANDLER
 # ============================================================
@@ -200,7 +237,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• Available: {available_codes_count}\n\n"
                 "<b>Commands:</b>\n"
                 "• /genlinks - Generate links (Premium / Stars)\n"
-                "• /available - View & manage unused codes\n"
+                "• /available - Browse by platform & duration/pack\n"
                 "• /activated - View activated codes & user details",
                 parse_mode="HTML",
             )
@@ -284,7 +321,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Click the button below to confirm and activate this gift on your current account:",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
-                        )
+    )
+
 # ============================================================
 # CLAIM CALLBACKS
 # ============================================================
@@ -558,7 +596,7 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(links_text, disable_web_page_preview=True)
 
 # ============================================================
-# /AVAILABLE (PAGINATED + GROUPED SUMMARY + DELETE BUTTONS)
+# /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + DELETE)
 # ============================================================
 
 
@@ -568,11 +606,176 @@ async def available_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ You are not authorized.")
         return
 
-    await send_available_page(update.message, 0, context, is_callback=False)
+    await send_platform_picker(update.message, is_callback=False)
+
+
+def _platform_title(platform: str) -> str:
+    return "All Platforms" if platform == "ALL" else platform
+
+
+async def send_platform_picker(target, is_callback: bool = False, notice: str | None = None):
+    with get_db_connection() as conn:
+        total_unused = conn.execute(
+            "SELECT COUNT(*) FROM codes WHERE activated = 0"
+        ).fetchone()[0]
+        rows = conn.execute(
+            """
+            SELECT order_name, COUNT(*) as cnt
+            FROM codes
+            WHERE activated = 0
+            GROUP BY order_name
+            """
+        ).fetchall()
+
+    counts_map = {str(r["order_name"]): int(r["cnt"]) for r in rows}
+
+    lines = []
+    if notice:
+        lines.append(f"{notice}\n")
+
+    lines.append("📦 <b>Available Links — Select Platform</b>\n")
+    lines.append(f"📊 Total Unused Stock: <b>{total_unused}</b>")
+    for p in PLATFORMS:
+        lines.append(f"• {html.escape(p)}: <b>{counts_map.get(p, 0)}</b>")
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                f"📦 Kinguin ({counts_map.get('Kinguin', 0)})",
+                callback_data="avail_plat:Kinguin",
+            ),
+            InlineKeyboardButton(
+                f"📦 BSV ({counts_map.get('BSV', 0)})",
+                callback_data="avail_plat:BSV",
+            ),
+            InlineKeyboardButton(
+                f"📦 G2A ({counts_map.get('G2A', 0)})",
+                callback_data="avail_plat:G2A",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                f"📋 All Platforms ({total_unused})",
+                callback_data="avail_plat:ALL",
+            )
+        ],
+    ]
+
+    text = "\n".join(lines)
+    if is_callback:
+        await target.edit_message_text(
+            text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+        )
+    else:
+        await target.reply_text(
+            text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+        )
+
+
+async def send_duration_picker(target, platform: str, is_callback: bool = True):
+    plat_label = _platform_title(platform)
+
+    with get_db_connection() as conn:
+        if platform == "ALL":
+            plat_total = conn.execute(
+                "SELECT COUNT(*) FROM codes WHERE activated = 0"
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT COALESCE(item_type, 'premium') as itype,
+                       COALESCE(item_value, duration_months) as ival,
+                       COUNT(*) as cnt
+                FROM codes
+                WHERE activated = 0
+                GROUP BY itype, ival
+                """
+            ).fetchall()
+        else:
+            plat_total = conn.execute(
+                "SELECT COUNT(*) FROM codes WHERE activated = 0 AND order_name = ?",
+                (platform,),
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT COALESCE(item_type, 'premium') as itype,
+                       COALESCE(item_value, duration_months) as ival,
+                       COUNT(*) as cnt
+                FROM codes
+                WHERE activated = 0 AND order_name = ?
+                GROUP BY itype, ival
+                """,
+                (platform,),
+            ).fetchall()
+
+    item_counts = {}
+    for r in rows:
+        key = f"{'s' if r['itype'] == 'stars' else 'p'}:{int(r['ival'] or 0)}"
+        item_counts[key] = int(r["cnt"])
+
+    lines = [
+        f"📦 <b>Platform:</b> {html.escape(plat_label)}",
+        f"🟢 <b>Unused Stock:</b> {plat_total}\n",
+        "⏳ <b>Select Duration / Pack:</b>",
+    ]
+
+    keyboard = []
+
+    # Telegram Premium duration buttons
+    prem_row = []
+    for m in PREMIUM_DURATIONS:
+        k = f"p:{m}"
+        c = item_counts.get(k, 0)
+        prem_row.append(
+            InlineKeyboardButton(
+                f"{m}M ({c})", callback_data=f"avail_spec:{platform}:{k}"
+            )
+        )
+    keyboard.append(prem_row)
+
+    # Telegram Stars pack buttons in rows of 3
+    star_buttons = []
+    for st in STAR_PACKS:
+        k = f"s:{st}"
+        c = item_counts.get(k, 0)
+        star_buttons.append(
+            InlineKeyboardButton(
+                f"⭐ {st:,} ({c})", callback_data=f"avail_spec:{platform}:{k}"
+            )
+        )
+    for i in range(0, len(star_buttons), 3):
+        keyboard.append(star_buttons[i : i + 3])
+
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                f"📋 All Durations / Packs ({plat_total})",
+                callback_data=f"avail_spec:{platform}:all",
+            )
+        ]
+    )
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                "🔙 Change Platform", callback_data="avail_plat_menu"
+            )
+        ]
+    )
+
+    text = "\n".join(lines)
+    if is_callback:
+        await target.edit_message_text(
+            text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+        )
+    else:
+        await target.reply_text(
+            text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+        )
 
 
 async def send_available_page(
     target,
+    platform: str,
+    spec_key: str,
     page: int,
     context: ContextTypes.DEFAULT_TYPE,
     is_callback: bool = False,
@@ -580,18 +783,25 @@ async def send_available_page(
 ):
     PER_PAGE = 8
     offset = page * PER_PAGE
+    plat_label = _platform_title(platform)
+    _, spec_display = format_spec_label(spec_key)
+
+    where_sql, params = build_spec_filter_sql(platform, spec_key)
 
     with get_db_connection() as conn:
         total_count = conn.execute(
-            "SELECT COUNT(*) FROM codes WHERE activated = 0"
+            f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}", params
         ).fetchone()[0]
 
-        summary_rows = conn.execute("""
+        summary_rows = conn.execute(
+            f"""
             SELECT order_name, item_type, item_value, duration_months, COUNT(*) as count
-            FROM codes WHERE activated = 0
+            FROM codes WHERE 1=1 {where_sql}
             GROUP BY order_name, item_type, item_value, duration_months
             ORDER BY order_name, item_type, item_value
-        """).fetchall()
+            """,
+            params,
+        ).fetchall()
 
         total_pages = max(1, (total_count + PER_PAGE - 1) // PER_PAGE)
         if page >= total_pages:
@@ -599,23 +809,47 @@ async def send_available_page(
             offset = page * PER_PAGE
 
         rows = conn.execute(
-            "SELECT * FROM codes WHERE activated = 0 ORDER BY rowid DESC LIMIT ? OFFSET ?",
-            (PER_PAGE, offset),
+            f"SELECT * FROM codes WHERE 1=1 {where_sql} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            params + [PER_PAGE, offset],
         ).fetchall()
 
+    keyboard = []
+
     if total_count == 0:
-        text = f"{notice}\n\n" if notice else ""
-        text += "🟢 No available codes found in stock."
+        lines = []
+        if notice:
+            lines.append(f"{notice}\n")
+        lines.append(f"📦 <b>Platform:</b> {html.escape(plat_label)}")
+        lines.append(f"✨ <b>Filter:</b> {html.escape(spec_display)}\n")
+        lines.append("🟢 No unused codes found for this selection.")
+
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    "⏳ Change Duration", callback_data=f"avail_plat:{platform}"
+                ),
+                InlineKeyboardButton(
+                    "🔙 Platform", callback_data="avail_plat_menu"
+                ),
+            ]
+        )
+        text = "\n".join(lines)
         if is_callback:
-            await target.edit_message_text(text)
+            await target.edit_message_text(
+                text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+            )
         else:
-            await target.reply_text(text)
+            await target.reply_text(
+                text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+            )
         return
 
     lines = []
     if notice:
         lines.append(f"{notice}\n")
 
+    lines.append(f"📦 <b>Platform:</b> {html.escape(plat_label)}")
+    lines.append(f"✨ <b>Filter:</b> {html.escape(spec_display)}\n")
     lines.append("📊 <b>Stock Summary (Unused Codes):</b>")
     for row in summary_rows:
         safe_order = html.escape(str(row["order_name"]))
@@ -624,11 +858,10 @@ async def send_available_page(
             f"• <b>{safe_order} ({html.escape(short_tag)}):</b> {row['count']} available"
         )
 
-    lines.append(f"\n📦 <b>Total Unused Stock:</b> {total_count}")
+    lines.append(f"\n📦 <b>Matching Unused Stock:</b> {total_count}")
     lines.append("\n-----------------------------------")
     lines.append(f"🟢 <b>Available Codes (Page {page + 1} of {total_pages}):</b>\n")
 
-    keyboard = []
     for idx, row in enumerate(rows, start=offset + 1):
         safe_order = html.escape(str(row["order_name"]))
         short_tag, _ = describe_row_item(row)
@@ -641,7 +874,7 @@ async def send_available_page(
             [
                 InlineKeyboardButton(
                     f"🗑 Delete {row['code']}",
-                    callback_data=f"ask_del:{row['code']}:{page}",
+                    callback_data=f"ask_del:{row['code']}:{platform}:{spec_key}:{page}",
                 )
             ]
         )
@@ -650,18 +883,32 @@ async def send_available_page(
     if page > 0:
         nav_buttons.append(
             InlineKeyboardButton(
-                "⬅️ Previous", callback_data=f"avail_page:{page - 1}"
+                "⬅️ Previous",
+                callback_data=f"avail_page:{platform}:{spec_key}:{page - 1}",
             )
         )
     if page < total_pages - 1:
         nav_buttons.append(
-            InlineKeyboardButton("Next ➡️", callback_data=f"avail_page:{page + 1}")
+            InlineKeyboardButton(
+                "Next ➡️",
+                callback_data=f"avail_page:{platform}:{spec_key}:{page + 1}",
+            )
         )
-
     if nav_buttons:
         keyboard.append(nav_buttons)
 
-    reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                "⏳ Change Duration", callback_data=f"avail_plat:{platform}"
+            ),
+            InlineKeyboardButton(
+                "🔙 Platform", callback_data="avail_plat_menu"
+            ),
+        ]
+    )
+
+    reply_markup = InlineKeyboardMarkup(keyboard)
     message_text = "\n".join(lines)
 
     if is_callback:
@@ -680,6 +927,49 @@ async def send_available_page(
         )
 
 
+async def available_platform_menu_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    await send_platform_picker(query, is_callback=True)
+
+
+async def available_platform_selected_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    platform = query.data.split(":", 1)[1]
+    await send_duration_picker(query, platform, is_callback=True)
+
+
+async def available_spec_selected_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    _, platform, spec_key = query.data.split(":", 2)
+    await send_available_page(
+        query, platform, spec_key, 0, context, is_callback=True
+    )
+
+
 async def available_page_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -690,8 +980,10 @@ async def available_page_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    page = int(query.data.split(":", 1)[1])
-    await send_available_page(query, page, context, is_callback=True)
+    _, platform, spec_key, page_str = query.data.split(":", 3)
+    await send_available_page(
+        query, platform, spec_key, int(page_str), context, is_callback=True
+    )
 
 
 async def ask_delete_code_callback(
@@ -704,7 +996,7 @@ async def ask_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    _, code, page_str = query.data.split(":", 2)
+    _, code, platform, spec_key, page_str = query.data.split(":", 4)
     page = int(page_str)
 
     with get_db_connection() as conn:
@@ -712,13 +1004,21 @@ async def ask_delete_code_callback(
 
     if not row:
         await send_available_page(
-            query, page, context, is_callback=True, notice=f"⚠️ Code <code>{html.escape(code)}</code> not found."
+            query,
+            platform,
+            spec_key,
+            page,
+            context,
+            is_callback=True,
+            notice=f"⚠️ Code <code>{html.escape(code)}</code> not found.",
         )
         return
 
     if row["activated"]:
         await send_available_page(
             query,
+            platform,
+            spec_key,
             page,
             context,
             is_callback=True,
@@ -733,10 +1033,12 @@ async def ask_delete_code_callback(
     keyboard = [
         [
             InlineKeyboardButton(
-                "✅ Yes, Delete", callback_data=f"do_del:{code}:{page}"
+                "✅ Yes, Delete",
+                callback_data=f"do_del:{code}:{platform}:{spec_key}:{page}",
             ),
             InlineKeyboardButton(
-                "❌ Cancel", callback_data=f"cancel_del:{page}"
+                "❌ Cancel",
+                callback_data=f"cancel_del:{platform}:{spec_key}:{page}",
             ),
         ]
     ]
@@ -762,7 +1064,7 @@ async def do_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    _, code, page_str = query.data.split(":", 2)
+    _, code, platform, spec_key, page_str = query.data.split(":", 4)
     page = int(page_str)
 
     with get_db_connection() as conn:
@@ -776,7 +1078,9 @@ async def do_delete_code_callback(
             conn.commit()
             notice = f"🗑 Deleted unused code <code>{html.escape(code)}</code>."
 
-    await send_available_page(query, page, context, is_callback=True, notice=notice)
+    await send_available_page(
+        query, platform, spec_key, page, context, is_callback=True, notice=notice
+    )
 
 
 async def cancel_delete_code_callback(
@@ -789,9 +1093,15 @@ async def cancel_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    page = int(query.data.split(":", 1)[1])
+    _, platform, spec_key, page_str = query.data.split(":", 3)
     await send_available_page(
-        query, page, context, is_callback=True, notice="ℹ️ Delete cancelled."
+        query,
+        platform,
+        spec_key,
+        int(page_str),
+        context,
+        is_callback=True,
+        notice="ℹ️ Delete cancelled.",
     )
 
 
@@ -876,7 +1186,22 @@ def main():
         CallbackQueryHandler(quantity_selected, pattern=r"^qty:")
     )
 
-    # Pagination & Delete Callbacks for Available Codes
+    # Available Platform -> Duration/Pack -> Links + Delete Callbacks
+    application.add_handler(
+        CallbackQueryHandler(
+            available_platform_menu_callback, pattern=r"^avail_plat_menu$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            available_platform_selected_callback, pattern=r"^avail_plat:"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            available_spec_selected_callback, pattern=r"^avail_spec:"
+        )
+    )
     application.add_handler(
         CallbackQueryHandler(available_page_callback, pattern=r"^avail_page:")
     )
