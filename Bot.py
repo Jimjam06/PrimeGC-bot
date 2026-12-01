@@ -259,7 +259,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "<b>Commands:</b>\n"
                 "• /genlinks - Generate links (Premium / Stars)\n"
                 "• /available - Browse by platform & duration/pack\n"
-                "• /activated - View activated codes & user details",
+                "• /activated - View activated codes & user details\n"
+                "• /delcode CODE1 CODE2 - Delete unused codes",
                 parse_mode="HTML",
             )
             return
@@ -622,7 +623,7 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + DELETE)
+# /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + BULK DELETE)
 # ============================================================
 
 
@@ -809,7 +810,7 @@ async def send_available_page(
         "page": page,
     }
 
-    PER_PAGE = 8
+    PER_PAGE = 10
     offset = page * PER_PAGE
     plat_label = _platform_title(platform)
     _, spec_display = format_spec_label(spec_key)
@@ -891,22 +892,18 @@ async def send_available_page(
     lines.append("\n-----------------------------------")
     lines.append(f"🟢 <b>Available Codes (Page {page + 1} of {total_pages}):</b>\n")
 
+    shown_codes = []
     for idx, row in enumerate(rows, start=offset + 1):
         safe_order = html.escape(str(row["order_name"]))
         short_tag, _ = describe_row_item(row)
         link = f"https://t.me/{BOT_USERNAME}?start={row['code']}"
+        shown_codes.append(str(row["code"]))
         lines.append(
             f"{idx}. 🔑 <code>{row['code']}</code> | {safe_order} ({html.escape(short_tag)})\n"
             f'🔗 <a href="{link}">{link}</a>\n'
         )
-        keyboard.append(
-            [
-                InlineKeyboardButton(
-                    f"🗑 Delete {row['code']}",
-                    callback_data=f"ask_del:{row['code']}",
-                )
-            ]
-        )
+
+    context.user_data["avail_shown_codes"] = shown_codes
 
     nav_buttons = []
     if page > 0:
@@ -925,6 +922,21 @@ async def send_available_page(
         )
     if nav_buttons:
         keyboard.append(nav_buttons)
+
+    bulk_row = [
+        InlineKeyboardButton(
+            f"🗑 Delete Shown ({len(shown_codes)})",
+            callback_data="ask_bulk:shown",
+        )
+    ]
+    if total_count > len(shown_codes):
+        bulk_row.append(
+            InlineKeyboardButton(
+                f"🔥 Delete Filter ({total_count})",
+                callback_data="ask_bulk:filter",
+            )
+        )
+    keyboard.append(bulk_row)
 
     keyboard.append(
         [
@@ -1015,7 +1027,7 @@ async def available_page_callback(
     )
 
 
-async def ask_delete_code_callback(
+async def ask_bulk_delete_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
@@ -1025,65 +1037,52 @@ async def ask_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    code = query.data.split(":", 1)[1]
-    platform, spec_key, page = _get_saved_avail_filter(context)
+    mode = query.data.split(":", 1)[1]
+    platform, spec_key, _ = _get_saved_avail_filter(context)
+    plat_label = _platform_title(platform)
+    _, spec_display = format_spec_label(spec_key)
 
-    with get_db_connection() as conn:
-        row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
-
-    if not row:
-        await send_available_page(
-            query,
-            platform,
-            spec_key,
-            page,
-            context,
-            is_callback=True,
-            notice=f"⚠️ Code <code>{html.escape(code)}</code> not found.",
-        )
-        return
-
-    if row["activated"]:
-        await send_available_page(
-            query,
-            platform,
-            spec_key,
-            page,
-            context,
-            is_callback=True,
-            notice=f"⚠️ Code <code>{html.escape(code)}</code> is already activated and kept for records.",
-        )
-        return
-
-    safe_order = html.escape(str(row["order_name"]))
-    _, full_label = describe_row_item(row)
-    safe_label = html.escape(full_label)
+    if mode == "shown":
+        shown_codes = context.user_data.get("avail_shown_codes") or []
+        if not shown_codes:
+            await query.edit_message_text(
+                "❌ No shown codes found in session. Run /available again."
+            )
+            return
+        count = len(shown_codes)
+        scope_text = f"Shown Codes on Current Page ({count})"
+    else:
+        where_sql, params = build_spec_filter_sql(platform, spec_key)
+        with get_db_connection() as conn:
+            count = conn.execute(
+                f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}", params
+            ).fetchone()[0]
+        if count == 0:
+            await query.edit_message_text("❌ No matching unused codes to delete.")
+            return
+        scope_text = f"All Matching Unused Codes ({count})"
 
     keyboard = [
         [
             InlineKeyboardButton(
-                "✅ Yes, Delete",
-                callback_data=f"do_del:{code}",
+                "✅ Yes, Delete Batch", callback_data=f"do_bulk:{mode}"
             ),
-            InlineKeyboardButton(
-                "❌ Cancel",
-                callback_data="cancel_del",
-            ),
+            InlineKeyboardButton("❌ Cancel", callback_data="cancel_bulk"),
         ]
     ]
 
     await query.edit_message_text(
-        "⚠️ <b>Confirm Delete</b>\n\n"
-        "Are you sure you want to permanently delete this unused code?\n\n"
-        f"🔑 <b>Code:</b> <code>{html.escape(code)}</code>\n"
-        f"📦 <b>Order:</b> {safe_order}\n"
-        f"✨ <b>Package:</b> {safe_label}",
+        "⚠️ <b>Confirm Bulk Delete</b>\n\n"
+        f"📦 <b>Platform:</b> {html.escape(plat_label)}\n"
+        f"✨ <b>Filter:</b> {html.escape(spec_display)}\n"
+        f"🗑 <b>Target:</b> {html.escape(scope_text)}\n\n"
+        "Only <b>unused</b> codes will be deleted. Activated codes stay safe.",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
     )
 
 
-async def do_delete_code_callback(
+async def do_bulk_delete_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
@@ -1093,26 +1092,36 @@ async def do_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    code = query.data.split(":", 1)[1]
+    mode = query.data.split(":", 1)[1]
     platform, spec_key, page = _get_saved_avail_filter(context)
 
     with get_db_connection() as conn:
-        row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
-        if not row:
-            notice = f"⚠️ Code <code>{html.escape(code)}</code> was already removed."
-        elif row["activated"]:
-            notice = f"⚠️ Code <code>{html.escape(code)}</code> is already activated; kept in history."
+        if mode == "shown":
+            shown_codes = context.user_data.pop("avail_shown_codes", []) or []
+            if shown_codes:
+                placeholders = ",".join("?" for _ in shown_codes)
+                cur = conn.execute(
+                    f"DELETE FROM codes WHERE activated = 0 AND code IN ({placeholders})",
+                    shown_codes,
+                )
+                deleted_count = cur.rowcount
+            else:
+                deleted_count = 0
         else:
-            conn.execute("DELETE FROM codes WHERE code = ? AND activated = 0", (code,))
-            conn.commit()
-            notice = f"🗑 Deleted unused code <code>{html.escape(code)}</code>."
+            where_sql, params = build_spec_filter_sql(platform, spec_key)
+            cur = conn.execute(
+                f"DELETE FROM codes WHERE 1=1 {where_sql}", params
+            )
+            deleted_count = cur.rowcount
+        conn.commit()
 
+    notice = f"🗑 Bulk deleted <b>{deleted_count}</b> unused code(s)."
     await send_available_page(
         query, platform, spec_key, page, context, is_callback=True, notice=notice
     )
 
 
-async def cancel_delete_code_callback(
+async def cancel_bulk_delete_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
@@ -1130,8 +1139,76 @@ async def cancel_delete_code_callback(
         page,
         context,
         is_callback=True,
-        notice="ℹ️ Delete cancelled.",
+        notice="ℹ️ Bulk delete cancelled.",
     )
+
+
+# ============================================================
+# /DELCODE COMMAND (SINGLE OR MULTIPLE CODES)
+# ============================================================
+
+
+async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not update.message or not user:
+        return
+    if not is_admin(user):
+        await update.message.reply_text("❌ You are not authorized to use this command.")
+        return
+
+    raw_args = " ".join(context.args or [])
+    tokens = [
+        t.strip().upper()
+        for t in raw_args.replace(",", " ").split()
+        if t.strip()
+    ]
+
+    if not tokens:
+        await update.message.reply_text(
+            "🗑 <b>Delete Unused Codes</b>\n\n"
+            "Usage:\n"
+            "<code>/delcode KNG-XXXXXXXXXX</code>\n"
+            "<code>/delcode KNG-CODE1 KNG-CODE2</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    # Deduplicate while preserving order
+    unique_codes = list(dict.fromkeys(tokens))
+    deleted = []
+    skipped_activated = []
+    not_found = []
+
+    with get_db_connection() as conn:
+        for c in unique_codes:
+            row = conn.execute("SELECT * FROM codes WHERE code = ?", (c,)).fetchone()
+            if not row:
+                not_found.append(c)
+            elif row["activated"]:
+                skipped_activated.append(c)
+            else:
+                conn.execute("DELETE FROM codes WHERE code = ? AND activated = 0", (c,))
+                deleted.append(c)
+        conn.commit()
+
+    lines = ["📋 <b>/delcode Result:</b>\n"]
+    if deleted:
+        lines.append(
+            f"✅ <b>Deleted ({len(deleted)}):</b> "
+            + ", ".join(f"<code>{html.escape(x)}</code>" for x in deleted)
+        )
+    if skipped_activated:
+        lines.append(
+            f"⚠️ <b>Kept Activated ({len(skipped_activated)}):</b> "
+            + ", ".join(f"<code>{html.escape(x)}</code>" for x in skipped_activated)
+        )
+    if not_found:
+        lines.append(
+            f"❌ <b>Not Found ({len(not_found)}):</b> "
+            + ", ".join(f"<code>{html.escape(x)}</code>" for x in not_found)
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 # ============================================================
@@ -1204,6 +1281,7 @@ def main():
     application.add_handler(CommandHandler("genlinks", genlinks))
     application.add_handler(CommandHandler("available", available_codes))
     application.add_handler(CommandHandler("activated", activated_codes))
+    application.add_handler(CommandHandler("delcode", delcode_command))
 
     # Stepped Generation Callbacks
     application.add_handler(
@@ -1215,7 +1293,7 @@ def main():
         CallbackQueryHandler(quantity_selected, pattern=r"^qty:")
     )
 
-    # Available Platform -> Duration/Pack -> Links + Delete Callbacks
+    # Available Platform -> Duration/Pack -> Links + Bulk Delete Callbacks
     application.add_handler(
         CallbackQueryHandler(
             available_platform_menu_callback, pattern=r"^avail_plat_menu$"
@@ -1235,13 +1313,13 @@ def main():
         CallbackQueryHandler(available_page_callback, pattern=r"^avail_page:")
     )
     application.add_handler(
-        CallbackQueryHandler(ask_delete_code_callback, pattern=r"^ask_del:")
+        CallbackQueryHandler(ask_bulk_delete_callback, pattern=r"^ask_bulk:")
     )
     application.add_handler(
-        CallbackQueryHandler(do_delete_code_callback, pattern=r"^do_del:")
+        CallbackQueryHandler(do_bulk_delete_callback, pattern=r"^do_bulk:")
     )
     application.add_handler(
-        CallbackQueryHandler(cancel_delete_code_callback, pattern=r"^cancel_del$")
+        CallbackQueryHandler(cancel_bulk_delete_callback, pattern=r"^cancel_bulk$")
     )
 
     # Stepped Activation Callbacks
