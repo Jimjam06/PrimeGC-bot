@@ -158,8 +158,16 @@ def format_time(dt: datetime) -> str:
 
 def describe_row_item(row) -> tuple[str, str]:
     """Return (short_tag, full_label) for a database row."""
-    item_type = row["item_type"] if "item_type" in row.keys() and row["item_type"] else "premium"
-    raw_val = row["item_value"] if "item_value" in row.keys() and row["item_value"] else row["duration_months"]
+    item_type = (
+        row["item_type"]
+        if "item_type" in row.keys() and row["item_type"]
+        else "premium"
+    )
+    raw_val = (
+        row["item_value"]
+        if "item_value" in row.keys() and row["item_value"]
+        else row["duration_months"]
+    )
     val = int(raw_val or 0)
 
     if item_type == "stars":
@@ -202,6 +210,19 @@ def build_spec_filter_sql(platform: str, spec_key: str) -> tuple[str, list]:
         params.append(st)
 
     return " AND " + " AND ".join(clauses), params
+
+
+def _platform_title(platform: str) -> str:
+    return "All Platforms" if platform == "ALL" else platform
+
+
+def _get_saved_avail_filter(context: ContextTypes.DEFAULT_TYPE) -> tuple[str, str, int]:
+    saved = context.user_data.get("avail_filter") or {}
+    return (
+        saved.get("platform", "ALL"),
+        saved.get("spec_key", "all"),
+        int(saved.get("page", 0)),
+    )
 
 
 # ============================================================
@@ -323,6 +344,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+
 # ============================================================
 # CLAIM CALLBACKS
 # ============================================================
@@ -349,7 +371,11 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_text("⚠️ This code has already been claimed.")
             return
 
-        item_type = row["item_type"] if "item_type" in row.keys() and row["item_type"] else "premium"
+        item_type = (
+            row["item_type"]
+            if "item_type" in row.keys() and row["item_type"]
+            else "premium"
+        )
         if item_type == "stars":
             expires_time = None
         else:
@@ -567,7 +593,6 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("❌ Session expired. Please use /genlinks again.")
         return
 
-    # Keep duration_months non-null for backward schema compatibility
     duration_col_val = pack_val if category == "premium" else 0
 
     codes_to_insert = []
@@ -595,6 +620,7 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.edit_message_text(links_text, disable_web_page_preview=True)
 
+
 # ============================================================
 # /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + DELETE)
 # ============================================================
@@ -609,11 +635,9 @@ async def available_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_platform_picker(update.message, is_callback=False)
 
 
-def _platform_title(platform: str) -> str:
-    return "All Platforms" if platform == "ALL" else platform
-
-
-async def send_platform_picker(target, is_callback: bool = False, notice: str | None = None):
+async def send_platform_picker(
+    target, is_callback: bool = False, notice: str | None = None
+):
     with get_db_connection() as conn:
         total_unused = conn.execute(
             "SELECT COUNT(*) FROM codes WHERE activated = 0"
@@ -720,7 +744,6 @@ async def send_duration_picker(target, platform: str, is_callback: bool = True):
 
     keyboard = []
 
-    # Telegram Premium duration buttons
     prem_row = []
     for m in PREMIUM_DURATIONS:
         k = f"p:{m}"
@@ -732,7 +755,6 @@ async def send_duration_picker(target, platform: str, is_callback: bool = True):
         )
     keyboard.append(prem_row)
 
-    # Telegram Stars pack buttons in rows of 3
     star_buttons = []
     for st in STAR_PACKS:
         k = f"s:{st}"
@@ -781,6 +803,12 @@ async def send_available_page(
     is_callback: bool = False,
     notice: str | None = None,
 ):
+    context.user_data["avail_filter"] = {
+        "platform": platform,
+        "spec_key": spec_key,
+        "page": page,
+    }
+
     PER_PAGE = 8
     offset = page * PER_PAGE
     plat_label = _platform_title(platform)
@@ -807,6 +835,7 @@ async def send_available_page(
         if page >= total_pages:
             page = total_pages - 1
             offset = page * PER_PAGE
+            context.user_data["avail_filter"]["page"] = page
 
         rows = conn.execute(
             f"SELECT * FROM codes WHERE 1=1 {where_sql} ORDER BY rowid DESC LIMIT ? OFFSET ?",
@@ -874,7 +903,7 @@ async def send_available_page(
             [
                 InlineKeyboardButton(
                     f"🗑 Delete {row['code']}",
-                    callback_data=f"ask_del:{row['code']}:{platform}:{spec_key}:{page}",
+                    callback_data=f"ask_del:{row['code']}",
                 )
             ]
         )
@@ -996,8 +1025,8 @@ async def ask_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    _, code, platform, spec_key, page_str = query.data.split(":", 4)
-    page = int(page_str)
+    code = query.data.split(":", 1)[1]
+    platform, spec_key, page = _get_saved_avail_filter(context)
 
     with get_db_connection() as conn:
         row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
@@ -1034,11 +1063,11 @@ async def ask_delete_code_callback(
         [
             InlineKeyboardButton(
                 "✅ Yes, Delete",
-                callback_data=f"do_del:{code}:{platform}:{spec_key}:{page}",
+                callback_data=f"do_del:{code}",
             ),
             InlineKeyboardButton(
                 "❌ Cancel",
-                callback_data=f"cancel_del:{platform}:{spec_key}:{page}",
+                callback_data="cancel_del",
             ),
         ]
     ]
@@ -1064,8 +1093,8 @@ async def do_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    _, code, platform, spec_key, page_str = query.data.split(":", 4)
-    page = int(page_str)
+    code = query.data.split(":", 1)[1]
+    platform, spec_key, page = _get_saved_avail_filter(context)
 
     with get_db_connection() as conn:
         row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
@@ -1093,12 +1122,12 @@ async def cancel_delete_code_callback(
         await query.edit_message_text("❌ You are not authorized.")
         return
 
-    _, platform, spec_key, page_str = query.data.split(":", 3)
+    platform, spec_key, page = _get_saved_avail_filter(context)
     await send_available_page(
         query,
         platform,
         spec_key,
-        int(page_str),
+        page,
         context,
         is_callback=True,
         notice="ℹ️ Delete cancelled.",
@@ -1212,7 +1241,7 @@ def main():
         CallbackQueryHandler(do_delete_code_callback, pattern=r"^do_del:")
     )
     application.add_handler(
-        CallbackQueryHandler(cancel_delete_code_callback, pattern=r"^cancel_del:")
+        CallbackQueryHandler(cancel_delete_code_callback, pattern=r"^cancel_del$")
     )
 
     # Stepped Activation Callbacks
