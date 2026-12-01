@@ -17,6 +17,11 @@ from telegram.ext import (
     ContextTypes,
 )
 
+try:
+    import libsql
+except ImportError:
+    libsql = None
+
 # ============================================================
 # CONFIG
 # ============================================================
@@ -24,6 +29,9 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 BOT_USERNAME = "PrimeGC_Topup_Bot"
 SUPPORT_USERNAME = "@PrimeGC_6"
+
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
 
 # Admin handles without '@'
 ADMIN_USERNAMES = {
@@ -39,6 +47,19 @@ DB_PATH = "codes.db"
 STAR_PACKS = [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 PREMIUM_DURATIONS = [3, 6, 12]
 PLATFORMS = ["Kinguin", "BSV", "G2A"]
+
+CODE_COLUMNS = [
+    "code",
+    "order_name",
+    "duration_months",
+    "item_type",
+    "item_value",
+    "activated",
+    "activated_by",
+    "activated_user_id",
+    "activated_at",
+    "expires_at",
+]
 
 # ============================================================
 # MINI WEB SERVER (To satisfy Render & UptimeRobot HEAD/GET requests)
@@ -68,15 +89,112 @@ def run_dummy_server():
 
 
 # ============================================================
-# DATABASE UTILITIES
+# DATABASE UTILITIES (TURSO / LIBSQL + LOCAL SQLITE FALLBACK)
 # ============================================================
 
 
-def get_db_connection():
-    """Create a thread-safe connection per operation."""
+def _using_turso() -> bool:
+    return bool(TURSO_DATABASE_URL)
+
+
+def _rows_to_dicts(cursor, rows) -> list[dict]:
+    if not rows:
+        return []
+    cols = [d[0] for d in (cursor.description or [])]
+    result = []
+    for r in rows:
+        if isinstance(r, sqlite3.Row):
+            result.append(dict(r))
+        elif isinstance(r, dict):
+            result.append(r)
+        else:
+            result.append({cols[i]: r[i] for i in range(len(cols))})
+    return result
+
+
+class DBHandle:
+    """Thin wrapper over sqlite3 / libsql connection with context-manager support."""
+
+    def __init__(self, conn, is_remote: bool):
+        self._conn = conn
+        self._is_remote = is_remote
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is None:
+                self.commit()
+        finally:
+            self.close()
+        return False
+
+    def execute(self, sql: str, params: list | tuple = ()):
+        cur = self._conn.execute(sql, list(params))
+        return cur
+
+    def executemany(self, sql: str, seq_of_params):
+        for params in seq_of_params:
+            self._conn.execute(sql, list(params))
+
+    def fetchone_dict(self, sql: str, params: list | tuple = ()) -> dict | None:
+        cur = self._conn.execute(sql, list(params))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        parsed = _rows_to_dicts(cur, [row])
+        return parsed[0] if parsed else None
+
+    def fetchall_dicts(self, sql: str, params: list | tuple = ()) -> list[dict]:
+        cur = self._conn.execute(sql, list(params))
+        rows = cur.fetchall()
+        return _rows_to_dicts(cur, rows)
+
+    def fetchval(self, sql: str, params: list | tuple = (), default=0):
+        cur = self._conn.execute(sql, list(params))
+        row = cur.fetchone()
+        if row is None:
+            return default
+        if isinstance(row, sqlite3.Row):
+            return row[0]
+        if isinstance(row, dict):
+            return next(iter(row.values()), default)
+        return row[0]
+
+    def commit(self):
+        self._conn.commit()
+        if self._is_remote and hasattr(self._conn, "sync"):
+            try:
+                self._conn.sync()
+            except Exception:
+                pass
+
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+
+def get_db_connection() -> DBHandle:
+    """Create a fresh Turso (libSQL) or local SQLite connection per operation."""
+    if _using_turso():
+        if libsql is None:
+            raise RuntimeError(
+                "libsql package is not installed. Add 'libsql' to requirements.txt."
+            )
+        if TURSO_AUTH_TOKEN:
+            conn = libsql.connect(
+                database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
+            )
+        else:
+            conn = libsql.connect(database=TURSO_DATABASE_URL)
+        return DBHandle(conn, is_remote=True)
+
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    return conn
+    return DBHandle(conn, is_remote=False)
 
 
 def init_db():
@@ -95,11 +213,12 @@ def init_db():
             expires_at TEXT
         )
         """)
-        cols = {
-            row["name"] for row in conn.execute("PRAGMA table_info(codes)").fetchall()
-        }
+        info_rows = conn.fetchall_dicts("PRAGMA table_info(codes)")
+        cols = {str(row["name"]) for row in info_rows if "name" in row}
         if "item_type" not in cols:
-            conn.execute("ALTER TABLE codes ADD COLUMN item_type TEXT DEFAULT 'premium'")
+            conn.execute(
+                "ALTER TABLE codes ADD COLUMN item_type TEXT DEFAULT 'premium'"
+            )
         if "item_value" not in cols:
             conn.execute("ALTER TABLE codes ADD COLUMN item_value INTEGER")
 
@@ -145,9 +264,9 @@ def generate_code(length: int = 10) -> str:
     while True:
         code = "KNG-" + "".join(secrets.choice(chars) for _ in range(length))
         with get_db_connection() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM codes WHERE code = ?", (code,)
-            ).fetchone()
+            row = conn.fetchone_dict(
+                "SELECT 1 AS ok FROM codes WHERE code = ?", (code,)
+            )
             if not row:
                 return code
 
@@ -156,17 +275,13 @@ def format_time(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
 
-def describe_row_item(row) -> tuple[str, str]:
-    """Return (short_tag, full_label) for a database row."""
-    item_type = (
-        row["item_type"]
-        if "item_type" in row.keys() and row["item_type"]
-        else "premium"
-    )
+def describe_row_item(row: dict) -> tuple[str, str]:
+    """Return (short_tag, full_label) for a database row dict."""
+    item_type = row.get("item_type") or "premium"
     raw_val = (
-        row["item_value"]
-        if "item_value" in row.keys() and row["item_value"]
-        else row["duration_months"]
+        row.get("item_value")
+        if row.get("item_value") is not None
+        else row.get("duration_months")
     )
     val = int(raw_val or 0)
 
@@ -243,10 +358,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         if is_admin(user):
             with get_db_connection() as conn:
-                total_codes = conn.execute("SELECT COUNT(*) FROM codes").fetchone()[0]
-                activated_codes = conn.execute(
-                    "SELECT COUNT(*) FROM codes WHERE activated = 1"
-                ).fetchone()[0]
+                total_codes = int(
+                    conn.fetchval("SELECT COUNT(*) FROM codes", default=0) or 0
+                )
+                activated_codes = int(
+                    conn.fetchval(
+                        "SELECT COUNT(*) FROM codes WHERE activated = 1", default=0
+                    )
+                    or 0
+                )
 
             available_codes_count = total_codes - activated_codes
 
@@ -287,9 +407,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     with get_db_connection() as conn:
-        row = conn.execute(
-            "SELECT * FROM codes WHERE code = ?", (code,)
-        ).fetchone()
+        row = conn.fetchone_dict("SELECT * FROM codes WHERE code = ?", (code,))
 
     if not row:
         await update.message.reply_text(
@@ -306,7 +424,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         expire_line = (
             f"📅 Expire at: {row['expires_at']}\n"
-            if row["expires_at"]
+            if row.get("expires_at")
             else ""
         )
         await update.message.reply_text(
@@ -363,7 +481,7 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
     activated_time = format_time(activated_dt)
 
     with get_db_connection() as conn:
-        row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
+        row = conn.fetchone_dict("SELECT * FROM codes WHERE code = ?", (code,))
         if not row:
             await query.edit_message_text("❌ This code does not exist.")
             return
@@ -372,15 +490,15 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_text("⚠️ This code has already been claimed.")
             return
 
-        item_type = (
-            row["item_type"]
-            if "item_type" in row.keys() and row["item_type"]
-            else "premium"
-        )
+        item_type = row.get("item_type") or "premium"
         if item_type == "stars":
             expires_time = None
         else:
-            months = int(row["item_value"] or row["duration_months"] or 0)
+            months = int(
+                row.get("item_value")
+                if row.get("item_value") is not None
+                else (row.get("duration_months") or 0)
+            )
             expires_dt = activated_dt + relativedelta(months=months)
             expires_time = format_time(expires_dt)
 
@@ -398,7 +516,7 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
         conn.commit()
 
-        if cursor.rowcount == 0:
+        if getattr(cursor, "rowcount", 1) == 0:
             await query.edit_message_text(
                 "⚠️ This code was just claimed by another session."
             )
@@ -417,7 +535,7 @@ async def confirm_claim_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     if ADMIN_CHAT_ID:
         safe_username = html.escape(username)
-        safe_order = html.escape(row["order_name"])
+        safe_order = html.escape(str(row["order_name"]))
         admin_alert = (
             "🔔 <b>New Link Activated!</b>\n\n"
             f"🔑 <b>Code:</b> <code>{code}</code>\n"
@@ -640,17 +758,20 @@ async def send_platform_picker(
     target, is_callback: bool = False, notice: str | None = None
 ):
     with get_db_connection() as conn:
-        total_unused = conn.execute(
-            "SELECT COUNT(*) FROM codes WHERE activated = 0"
-        ).fetchone()[0]
-        rows = conn.execute(
+        total_unused = int(
+            conn.fetchval(
+                "SELECT COUNT(*) FROM codes WHERE activated = 0", default=0
+            )
+            or 0
+        )
+        rows = conn.fetchall_dicts(
             """
             SELECT order_name, COUNT(*) as cnt
             FROM codes
             WHERE activated = 0
             GROUP BY order_name
             """
-        ).fetchall()
+        )
 
     counts_map = {str(r["order_name"]): int(r["cnt"]) for r in rows}
 
@@ -702,35 +823,42 @@ async def send_duration_picker(target, platform: str, is_callback: bool = True):
 
     with get_db_connection() as conn:
         if platform == "ALL":
-            plat_total = conn.execute(
-                "SELECT COUNT(*) FROM codes WHERE activated = 0"
-            ).fetchone()[0]
-            rows = conn.execute(
+            plat_total = int(
+                conn.fetchval(
+                    "SELECT COUNT(*) FROM codes WHERE activated = 0", default=0
+                )
+                or 0
+            )
+            rows = conn.fetchall_dicts(
                 """
                 SELECT COALESCE(item_type, 'premium') as itype,
                        COALESCE(item_value, duration_months) as ival,
                        COUNT(*) as cnt
                 FROM codes
                 WHERE activated = 0
-                GROUP BY itype, ival
+                GROUP BY COALESCE(item_type, 'premium'), COALESCE(item_value, duration_months)
                 """
-            ).fetchall()
+            )
         else:
-            plat_total = conn.execute(
-                "SELECT COUNT(*) FROM codes WHERE activated = 0 AND order_name = ?",
-                (platform,),
-            ).fetchone()[0]
-            rows = conn.execute(
+            plat_total = int(
+                conn.fetchval(
+                    "SELECT COUNT(*) FROM codes WHERE activated = 0 AND order_name = ?",
+                    (platform,),
+                    default=0,
+                )
+                or 0
+            )
+            rows = conn.fetchall_dicts(
                 """
                 SELECT COALESCE(item_type, 'premium') as itype,
                        COALESCE(item_value, duration_months) as ival,
                        COUNT(*) as cnt
                 FROM codes
                 WHERE activated = 0 AND order_name = ?
-                GROUP BY itype, ival
+                GROUP BY COALESCE(item_type, 'premium'), COALESCE(item_value, duration_months)
                 """,
                 (platform,),
-            ).fetchall()
+            )
 
     item_counts = {}
     for r in rows:
@@ -818,11 +946,14 @@ async def send_available_page(
     where_sql, params = build_spec_filter_sql(platform, spec_key)
 
     with get_db_connection() as conn:
-        total_count = conn.execute(
-            f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}", params
-        ).fetchone()[0]
+        total_count = int(
+            conn.fetchval(
+                f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}", params, default=0
+            )
+            or 0
+        )
 
-        summary_rows = conn.execute(
+        summary_rows = conn.fetchall_dicts(
             f"""
             SELECT order_name, item_type, item_value, duration_months, COUNT(*) as count
             FROM codes WHERE 1=1 {where_sql}
@@ -830,7 +961,7 @@ async def send_available_page(
             ORDER BY order_name, item_type, item_value
             """,
             params,
-        ).fetchall()
+        )
 
         total_pages = max(1, (total_count + PER_PAGE - 1) // PER_PAGE)
         if page >= total_pages:
@@ -838,10 +969,10 @@ async def send_available_page(
             offset = page * PER_PAGE
             context.user_data["avail_filter"]["page"] = page
 
-        rows = conn.execute(
+        rows = conn.fetchall_dicts(
             f"SELECT * FROM codes WHERE 1=1 {where_sql} ORDER BY rowid DESC LIMIT ? OFFSET ?",
             params + [PER_PAGE, offset],
-        ).fetchall()
+        )
 
     keyboard = []
 
@@ -1054,9 +1185,14 @@ async def ask_bulk_delete_callback(
     else:
         where_sql, params = build_spec_filter_sql(platform, spec_key)
         with get_db_connection() as conn:
-            count = conn.execute(
-                f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}", params
-            ).fetchone()[0]
+            count = int(
+                conn.fetchval(
+                    f"SELECT COUNT(*) FROM codes WHERE 1=1 {where_sql}",
+                    params,
+                    default=0,
+                )
+                or 0
+            )
         if count == 0:
             await query.edit_message_text("❌ No matching unused codes to delete.")
             return
@@ -1098,21 +1234,16 @@ async def do_bulk_delete_callback(
     with get_db_connection() as conn:
         if mode == "shown":
             shown_codes = context.user_data.pop("avail_shown_codes", []) or []
-            if shown_codes:
-                placeholders = ",".join("?" for _ in shown_codes)
+            deleted_count = 0
+            for c in shown_codes:
                 cur = conn.execute(
-                    f"DELETE FROM codes WHERE activated = 0 AND code IN ({placeholders})",
-                    shown_codes,
+                    "DELETE FROM codes WHERE activated = 0 AND code = ?", (c,)
                 )
-                deleted_count = cur.rowcount
-            else:
-                deleted_count = 0
+                deleted_count += int(getattr(cur, "rowcount", 0) or 0)
         else:
             where_sql, params = build_spec_filter_sql(platform, spec_key)
-            cur = conn.execute(
-                f"DELETE FROM codes WHERE 1=1 {where_sql}", params
-            )
-            deleted_count = cur.rowcount
+            cur = conn.execute(f"DELETE FROM codes WHERE 1=1 {where_sql}", params)
+            deleted_count = int(getattr(cur, "rowcount", 0) or 0)
         conn.commit()
 
     notice = f"🗑 Bulk deleted <b>{deleted_count}</b> unused code(s)."
@@ -1173,7 +1304,6 @@ async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Deduplicate while preserving order
     unique_codes = list(dict.fromkeys(tokens))
     deleted = []
     skipped_activated = []
@@ -1181,7 +1311,7 @@ async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     with get_db_connection() as conn:
         for c in unique_codes:
-            row = conn.execute("SELECT * FROM codes WHERE code = ?", (c,)).fetchone()
+            row = conn.fetchone_dict("SELECT * FROM codes WHERE code = ?", (c,))
             if not row:
                 not_found.append(c)
             elif row["activated"]:
@@ -1223,9 +1353,9 @@ async def activated_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     with get_db_connection() as conn:
-        rows = conn.execute(
+        rows = conn.fetchall_dicts(
             "SELECT * FROM codes WHERE activated = 1 ORDER BY rowid DESC LIMIT 50"
-        ).fetchall()
+        )
 
     if not rows:
         await update.message.reply_text("⚠️ No activated codes found.")
@@ -1238,7 +1368,7 @@ async def activated_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         short_tag, _ = describe_row_item(row)
         expire_line = (
             f"📅 Expires: {row['expires_at']}\n"
-            if row["expires_at"]
+            if row.get("expires_at")
             else ""
         )
         lines.append(
