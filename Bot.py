@@ -200,7 +200,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• Available: {available_codes_count}\n\n"
                 "<b>Commands:</b>\n"
                 "• /genlinks - Generate links (Premium / Stars)\n"
-                "• /available - View unused/available codes\n"
+                "• /available - View & manage unused codes\n"
                 "• /activated - View activated codes & user details",
                 parse_mode="HTML",
             )
@@ -284,8 +284,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Click the button below to confirm and activate this gift on your current account:",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
-    )
-    # ============================================================
+                        )
+# ============================================================
 # CLAIM CALLBACKS
 # ============================================================
 
@@ -558,7 +558,7 @@ async def quantity_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(links_text, disable_web_page_preview=True)
 
 # ============================================================
-# /AVAILABLE (PAGINATED + GROUPED SUMMARY)
+# /AVAILABLE (PAGINATED + GROUPED SUMMARY + DELETE BUTTONS)
 # ============================================================
 
 
@@ -572,9 +572,13 @@ async def available_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def send_available_page(
-    target, page: int, context: ContextTypes.DEFAULT_TYPE, is_callback: bool = False
+    target,
+    page: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    is_callback: bool = False,
+    notice: str | None = None,
 ):
-    PER_PAGE = 10
+    PER_PAGE = 8
     offset = page * PER_PAGE
 
     with get_db_connection() as conn:
@@ -589,20 +593,30 @@ async def send_available_page(
             ORDER BY order_name, item_type, item_value
         """).fetchall()
 
+        total_pages = max(1, (total_count + PER_PAGE - 1) // PER_PAGE)
+        if page >= total_pages:
+            page = total_pages - 1
+            offset = page * PER_PAGE
+
         rows = conn.execute(
             "SELECT * FROM codes WHERE activated = 0 ORDER BY rowid DESC LIMIT ? OFFSET ?",
             (PER_PAGE, offset),
         ).fetchall()
 
     if total_count == 0:
-        text = "🟢 No available codes found in stock."
+        text = f"{notice}\n\n" if notice else ""
+        text += "🟢 No available codes found in stock."
         if is_callback:
             await target.edit_message_text(text)
         else:
             await target.reply_text(text)
         return
 
-    lines = ["📊 <b>Stock Summary (Unused Codes):</b>"]
+    lines = []
+    if notice:
+        lines.append(f"{notice}\n")
+
+    lines.append("📊 <b>Stock Summary (Unused Codes):</b>")
     for row in summary_rows:
         safe_order = html.escape(str(row["order_name"]))
         short_tag, _ = describe_row_item(row)
@@ -610,21 +624,28 @@ async def send_available_page(
             f"• <b>{safe_order} ({html.escape(short_tag)}):</b> {row['count']} available"
         )
 
-    total_pages = (total_count + PER_PAGE - 1) // PER_PAGE
     lines.append(f"\n📦 <b>Total Unused Stock:</b> {total_count}")
     lines.append("\n-----------------------------------")
     lines.append(f"🟢 <b>Available Codes (Page {page + 1} of {total_pages}):</b>\n")
 
-    for row in rows:
+    keyboard = []
+    for idx, row in enumerate(rows, start=offset + 1):
         safe_order = html.escape(str(row["order_name"]))
         short_tag, _ = describe_row_item(row)
         link = f"https://t.me/{BOT_USERNAME}?start={row['code']}"
         lines.append(
-            f"🔑 <code>{row['code']}</code> | {safe_order} ({html.escape(short_tag)})\n"
+            f"{idx}. 🔑 <code>{row['code']}</code> | {safe_order} ({html.escape(short_tag)})\n"
             f'🔗 <a href="{link}">{link}</a>\n'
         )
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    f"🗑 Delete {row['code']}",
+                    callback_data=f"ask_del:{row['code']}:{page}",
+                )
+            ]
+        )
 
-    keyboard = []
     nav_buttons = []
     if page > 0:
         nav_buttons.append(
@@ -671,6 +692,107 @@ async def available_page_callback(
 
     page = int(query.data.split(":", 1)[1])
     await send_available_page(query, page, context, is_callback=True)
+
+
+async def ask_delete_code_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    _, code, page_str = query.data.split(":", 2)
+    page = int(page_str)
+
+    with get_db_connection() as conn:
+        row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
+
+    if not row:
+        await send_available_page(
+            query, page, context, is_callback=True, notice=f"⚠️ Code <code>{html.escape(code)}</code> not found."
+        )
+        return
+
+    if row["activated"]:
+        await send_available_page(
+            query,
+            page,
+            context,
+            is_callback=True,
+            notice=f"⚠️ Code <code>{html.escape(code)}</code> is already activated and kept for records.",
+        )
+        return
+
+    safe_order = html.escape(str(row["order_name"]))
+    _, full_label = describe_row_item(row)
+    safe_label = html.escape(full_label)
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "✅ Yes, Delete", callback_data=f"do_del:{code}:{page}"
+            ),
+            InlineKeyboardButton(
+                "❌ Cancel", callback_data=f"cancel_del:{page}"
+            ),
+        ]
+    ]
+
+    await query.edit_message_text(
+        "⚠️ <b>Confirm Delete</b>\n\n"
+        "Are you sure you want to permanently delete this unused code?\n\n"
+        f"🔑 <b>Code:</b> <code>{html.escape(code)}</code>\n"
+        f"📦 <b>Order:</b> {safe_order}\n"
+        f"✨ <b>Package:</b> {safe_label}",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
+    )
+
+
+async def do_delete_code_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    _, code, page_str = query.data.split(":", 2)
+    page = int(page_str)
+
+    with get_db_connection() as conn:
+        row = conn.execute("SELECT * FROM codes WHERE code = ?", (code,)).fetchone()
+        if not row:
+            notice = f"⚠️ Code <code>{html.escape(code)}</code> was already removed."
+        elif row["activated"]:
+            notice = f"⚠️ Code <code>{html.escape(code)}</code> is already activated; kept in history."
+        else:
+            conn.execute("DELETE FROM codes WHERE code = ? AND activated = 0", (code,))
+            conn.commit()
+            notice = f"🗑 Deleted unused code <code>{html.escape(code)}</code>."
+
+    await send_available_page(query, page, context, is_callback=True, notice=notice)
+
+
+async def cancel_delete_code_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer("Cancelled")
+
+    if not is_admin(query.from_user):
+        await query.edit_message_text("❌ You are not authorized.")
+        return
+
+    page = int(query.data.split(":", 1)[1])
+    await send_available_page(
+        query, page, context, is_callback=True, notice="ℹ️ Delete cancelled."
+    )
 
 
 # ============================================================
@@ -754,9 +876,18 @@ def main():
         CallbackQueryHandler(quantity_selected, pattern=r"^qty:")
     )
 
-    # Pagination Callback for Available Codes
+    # Pagination & Delete Callbacks for Available Codes
     application.add_handler(
         CallbackQueryHandler(available_page_callback, pattern=r"^avail_page:")
+    )
+    application.add_handler(
+        CallbackQueryHandler(ask_delete_code_callback, pattern=r"^ask_del:")
+    )
+    application.add_handler(
+        CallbackQueryHandler(do_delete_code_callback, pattern=r"^do_del:")
+    )
+    application.add_handler(
+        CallbackQueryHandler(cancel_delete_code_callback, pattern=r"^cancel_del:")
     )
 
     # Stepped Activation Callbacks
