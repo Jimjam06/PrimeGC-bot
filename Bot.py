@@ -83,7 +83,7 @@ def run_dummy_server():
 
 
 # ============================================================
-# DATABASE UTILITIES (TURSO / LIBSQL + LOCAL SQLITE FALLBACK)
+# DATABASE UTILITIES (TURSO EMBEDDED REPLICA + SQLITE FALLBACK)
 # ============================================================
 
 
@@ -171,18 +171,17 @@ class DBHandle:
 
 
 def get_db_connection() -> DBHandle:
-    """Create a fresh Turso (libSQL) or local SQLite connection per operation."""
+    """Use Turso Embedded Replica (instant local reads + cloud sync) or local SQLite."""
     if _using_turso():
         if libsql is None:
             raise RuntimeError(
                 "libsql package is not installed. Add 'libsql' to requirements.txt."
             )
-        if TURSO_AUTH_TOKEN:
-            conn = libsql.connect(
-                database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
-            )
-        else:
-            conn = libsql.connect(database=TURSO_DATABASE_URL)
+        conn = libsql.connect(
+            database=DB_PATH,
+            sync_url=TURSO_DATABASE_URL,
+            auth_token=TURSO_AUTH_TOKEN,
+        )
         return DBHandle(conn, is_remote=True)
 
     conn = sqlite3.connect(DB_PATH)
@@ -192,6 +191,12 @@ def get_db_connection() -> DBHandle:
 
 def init_db():
     with get_db_connection() as conn:
+        if _using_turso() and hasattr(conn._conn, "sync"):
+            try:
+                conn._conn.sync()
+            except Exception as e:
+                print(f"⚠️ Initial Turso sync warning: {e}")
+
         conn.execute("""
         CREATE TABLE IF NOT EXISTS codes (
             code TEXT PRIMARY KEY,
@@ -241,8 +246,7 @@ def init_db():
         )
         conn.commit()
 
-
-# ============================================================
+        # ============================================================
 # HELPERS
 # ============================================================
 
@@ -401,23 +405,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         if is_admin(user):
             with get_db_connection() as conn:
-                total_codes = int(
-                    conn.fetchval("SELECT COUNT(*) FROM codes", default=0) or 0
-                )
-                activated_codes = int(
-                    conn.fetchval(
-                        "SELECT COUNT(*) FROM codes WHERE activated = 1", default=0
-                    )
-                    or 0
-                )
-                pending_fulfill = int(
-                    conn.fetchval(
-                        "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 0",
-                        default=0,
-                    )
-                    or 0
-                )
+                stats = conn.fetchone_dict(
+                    """
+                    SELECT
+                        COUNT(*) AS total_codes,
+                        SUM(CASE WHEN activated = 1 THEN 1 ELSE 0 END) AS activated_codes,
+                        SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 0 THEN 1 ELSE 0 END) AS pending_fulfill
+                    FROM codes
+                    """
+                ) or {}
 
+            total_codes = int(stats.get("total_codes") or 0)
+            activated_codes = int(stats.get("activated_codes") or 0)
+            pending_fulfill = int(stats.get("pending_fulfill") or 0)
             available_codes_count = total_codes - activated_codes
 
             await update.message.reply_text(
@@ -610,10 +610,8 @@ async def cancel_claim_callback(update: Update, context: ContextTypes.DEFAULT_TY
     await query.answer()
     await query.edit_message_text(
         "❌ Activation cancelled. Your code has not been used."
-    )
-
-
-# ============================================================
+        )
+    # ============================================================
 # /GENLINKS & STEPPED CALLBACKS (WITH CUSTOM QTY)
 # ============================================================
 
@@ -845,9 +843,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _create_and_send_links(
         update.message.reply_text, context, category, order_name, pack_val, qty
     )
-
-
-# ============================================================
+    # ============================================================
 # /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + BULK DELETE)
 # ============================================================
 
@@ -1380,9 +1376,7 @@ async def cancel_bulk_delete_callback(
         is_callback=True,
         notice="ℹ️ Bulk delete cancelled.",
     )
-
-
-# ============================================================
+    # ============================================================
 # /DELCODE COMMAND (SINGLE OR MULTIPLE CODES)
 # ============================================================
 
@@ -1456,20 +1450,16 @@ async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _send_activated_view(target, mode: str = "all", is_callback: bool = False):
     with get_db_connection() as conn:
-        pending_cnt = int(
-            conn.fetchval(
-                "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 0",
-                default=0,
-            )
-            or 0
-        )
-        fulfilled_cnt = int(
-            conn.fetchval(
-                "SELECT COUNT(*) FROM codes WHERE activated = 1 AND COALESCE(fulfilled, 0) = 1",
-                default=0,
-            )
-            or 0
-        )
+        counts = conn.fetchone_dict(
+            """
+            SELECT
+                SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 0 THEN 1 ELSE 0 END) AS pending_cnt,
+                SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 1 THEN 1 ELSE 0 END) AS fulfilled_cnt
+            FROM codes
+            """
+        ) or {}
+        pending_cnt = int(counts.get("pending_cnt") or 0)
+        fulfilled_cnt = int(counts.get("fulfilled_cnt") or 0)
 
         if mode == "pending":
             rows = conn.fetchall_dicts(
@@ -1674,7 +1664,7 @@ def validate_startup_config() -> bool:
             print(
                 "⚠️ WARNING: TURSO_DATABASE_URL format looks unusual; attempting connection anyway."
             )
-        print("☁️ Storage mode: Turso Cloud DB (persistent)")
+        print("☁️ Storage mode: Turso Embedded Replica (persistent)")
     else:
         print(f"💾 Storage mode: Local SQLite ({DB_PATH})")
 
@@ -1773,3 +1763,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
