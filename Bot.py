@@ -1,6 +1,7 @@
 import html
 import os
 import secrets
+import shutil
 import sqlite3
 import string
 import threading
@@ -45,6 +46,7 @@ ADMIN_CHAT_ID = 1123404836
 
 IST = ZoneInfo("Asia/Kolkata")
 DB_PATH = "codes.db"
+REPLICA_DB_PATH = os.path.join("turso_replica", "codes.db")
 
 STAR_PACKS = [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 PREMIUM_DURATIONS = [3, 6, 12]
@@ -170,6 +172,14 @@ class DBHandle:
             pass
 
 
+def _reset_replica_dir():
+    replica_dir = os.path.dirname(REPLICA_DB_PATH)
+    if replica_dir and os.path.exists(replica_dir):
+        shutil.rmtree(replica_dir, ignore_errors=True)
+    if replica_dir:
+        os.makedirs(replica_dir, exist_ok=True)
+
+
 def get_db_connection() -> DBHandle:
     """Use Turso Embedded Replica (instant local reads + cloud sync) or local SQLite."""
     if _using_turso():
@@ -177,12 +187,27 @@ def get_db_connection() -> DBHandle:
             raise RuntimeError(
                 "libsql package is not installed. Add 'libsql' to requirements.txt."
             )
-        conn = libsql.connect(
-            database=DB_PATH,
-            sync_url=TURSO_DATABASE_URL,
-            auth_token=TURSO_AUTH_TOKEN,
-        )
-        return DBHandle(conn, is_remote=True)
+        replica_dir = os.path.dirname(REPLICA_DB_PATH)
+        if replica_dir:
+            os.makedirs(replica_dir, exist_ok=True)
+
+        try:
+            conn = libsql.connect(
+                database=REPLICA_DB_PATH,
+                sync_url=TURSO_DATABASE_URL,
+                auth_token=TURSO_AUTH_TOKEN,
+            )
+            return DBHandle(conn, is_remote=True)
+        except Exception as e:
+            if "invalid local state" in str(e).lower():
+                _reset_replica_dir()
+                conn = libsql.connect(
+                    database=REPLICA_DB_PATH,
+                    sync_url=TURSO_DATABASE_URL,
+                    auth_token=TURSO_AUTH_TOKEN,
+                )
+                return DBHandle(conn, is_remote=True)
+            raise
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -190,12 +215,27 @@ def get_db_connection() -> DBHandle:
 
 
 def init_db():
-    with get_db_connection() as conn:
+    try:
+        conn = get_db_connection()
+    except Exception as e:
+        if _using_turso() and "invalid local state" in str(e).lower():
+            _reset_replica_dir()
+            conn = get_db_connection()
+        else:
+            raise
+
+    with conn:
         if _using_turso() and hasattr(conn._conn, "sync"):
             try:
                 conn._conn.sync()
             except Exception as e:
-                print(f"⚠️ Initial Turso sync warning: {e}")
+                if "invalid local state" in str(e).lower():
+                    conn.close()
+                    _reset_replica_dir()
+                    conn = get_db_connection()
+                    conn._conn.sync()
+                else:
+                    print(f"⚠️ Initial Turso sync warning: {e}")
 
         conn.execute("""
         CREATE TABLE IF NOT EXISTS codes (
@@ -246,7 +286,8 @@ def init_db():
         )
         conn.commit()
 
-        # ============================================================
+
+# ============================================================
 # HELPERS
 # ============================================================
 
@@ -405,15 +446,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         if is_admin(user):
             with get_db_connection() as conn:
-                stats = conn.fetchone_dict(
-                    """
+                stats = (
+                    conn.fetchone_dict(
+                        """
                     SELECT
                         COUNT(*) AS total_codes,
                         SUM(CASE WHEN activated = 1 THEN 1 ELSE 0 END) AS activated_codes,
                         SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 0 THEN 1 ELSE 0 END) AS pending_fulfill
                     FROM codes
                     """
-                ) or {}
+                    )
+                    or {}
+                )
 
             total_codes = int(stats.get("total_codes") or 0)
             activated_codes = int(stats.get("activated_codes") or 0)
@@ -610,8 +654,10 @@ async def cancel_claim_callback(update: Update, context: ContextTypes.DEFAULT_TY
     await query.answer()
     await query.edit_message_text(
         "❌ Activation cancelled. Your code has not been used."
-        )
-    # ============================================================
+    )
+
+
+# ============================================================
 # /GENLINKS & STEPPED CALLBACKS (WITH CUSTOM QTY)
 # ============================================================
 
@@ -804,7 +850,9 @@ async def cancel_custom_qty_callback(
     context.user_data.pop("selected_category", None)
     context.user_data.pop("selected_order", None)
     context.user_data.pop("selected_pack", None)
-    await query.edit_message_text("❌ Custom quantity cancelled. Use /genlinks to start again.")
+    await query.edit_message_text(
+        "❌ Custom quantity cancelled. Use /genlinks to start again."
+    )
 
 
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -843,7 +891,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _create_and_send_links(
         update.message.reply_text, context, category, order_name, pack_val, qty
     )
-    # ============================================================
+
+
+# ============================================================
 # /AVAILABLE (PLATFORM -> DURATION/PACK -> LINKS + BULK DELETE)
 # ============================================================
 
@@ -1376,7 +1426,9 @@ async def cancel_bulk_delete_callback(
         is_callback=True,
         notice="ℹ️ Bulk delete cancelled.",
     )
-    # ============================================================
+
+
+# ============================================================
 # /DELCODE COMMAND (SINGLE OR MULTIPLE CODES)
 # ============================================================
 
@@ -1450,14 +1502,17 @@ async def delcode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _send_activated_view(target, mode: str = "all", is_callback: bool = False):
     with get_db_connection() as conn:
-        counts = conn.fetchone_dict(
-            """
+        counts = (
+            conn.fetchone_dict(
+                """
             SELECT
                 SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 0 THEN 1 ELSE 0 END) AS pending_cnt,
                 SUM(CASE WHEN activated = 1 AND COALESCE(fulfilled, 0) = 1 THEN 1 ELSE 0 END) AS fulfilled_cnt
             FROM codes
             """
-        ) or {}
+            )
+            or {}
+        )
         pending_cnt = int(counts.get("pending_cnt") or 0)
         fulfilled_cnt = int(counts.get("fulfilled_cnt") or 0)
 
@@ -1763,4 +1818,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
